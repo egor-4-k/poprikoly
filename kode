@@ -1,463 +1,750 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use iced::widget::{container, image as iced_image};
-use iced::window;
-use iced::window::raw_window_handle::RawWindowHandle;
-use iced::{
-    executor, time, Application, Command, ContentFit, Element, Length, Point, Settings, Size,
-    Subscription, Theme,
-};
 use image::imageops::FilterType;
-use image::RgbaImage;
-use std::time::Duration;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr;
 
 const IMAGE_SIZE: f32 = 48.0;
 const OFFSET_X: i32 = 18;
 const OFFSET_Y: i32 = 22;
-const ALPHA_THRESHOLD: u8 = 127;
 
 const SPRITE_BYTES: [&[u8]; 2] = [
     include_bytes!("../lit.png"),
     include_bytes!("../lit2.png"),
 ];
 
-#[cfg(target_os = "windows")]
-mod win32 {
-    use super::ALPHA_THRESHOLD;
-    use image::RgbaImage;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_LAYERED: isize = 0x0008_0000;
-    const WS_EX_TRANSPARENT: isize = 0x0000_0020;
-    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
-    const WS_EX_APPWINDOW: isize = 0x0004_0000;
-    const HWND_TOPMOST: isize = -1;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const RGN_OR: i32 = 2;
+const HWND_TOPMOST: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const ULW_ALPHA: u32 = 0x0000_0002;
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
+const DIB_RGB_COLORS: u32 = 0;
+const SW_HIDE: i32 = 0;
+const SW_SHOWNA: i32 = 8;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
-    const VK_CONTROL: i32 = 0x11;
-    const VK_MENU: i32 = 0x12;
-    const VK_A: i32 = 0x41;
-    const VK_Q: i32 = 0x51;
-        const VK_S: i32 = 0x77; // Ctrl + Alt + F8
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const PROCESS_VM_READ: u32 = 0x0010;
+const LIST_MODULES_ALL: u32 = 0x03;
+const QUNS_BUSY: i32 = 2;
+const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+
+const IGNORED_EXES: &[&str] = &[
+    "explorer.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "brave.exe",
+    "discord.exe",
+    "telegram.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "webwallpaper32.exe",
+    "ui32.exe",
+    "ui64.exe",
+];
 
 
-    const HKEY_CURRENT_USER: isize = -2147483647;
-    const KEY_READ: u32 = 0x0002_0019;
-    const KEY_WRITE: u32 = 0x0002_0006;
-    const REG_SZ: u32 = 1;
-    const ERROR_SUCCESS: i32 = 0;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_A: i32 = 0x41;
+const VK_Q: i32 = 0x51;
+const VK_S: i32 = 0x77; // Ctrl + Alt + F8
 
-    const MB_OK: u32 = 0x0000_0000;
-    const MB_ICONWARNING: u32 = 0x0000_0030;
+const HKEY_CURRENT_USER: isize = -2147483647;
+const KEY_READ: u32 = 0x0002_0019;
+const KEY_WRITE: u32 = 0x0002_0006;
+const REG_SZ: u32 = 1;
+const ERROR_SUCCESS: i32 = 0;
 
-    const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const RUN_VALUE_NAME: &str = "MouseFollower";
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 
-    #[repr(C)]
-    #[derive(Copy, Clone, Default)]
-    struct WinPoint {
+const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "MouseFollower";
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: isize,
+    h_icon: isize,
+    h_cursor: isize,
+    hbr_background: isize,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> isize;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+    fn QueryFullProcessImageNameW(
+        hprocess: isize,
+        flags: u32,
+        exe_name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn K32EnumProcessModulesEx(
+        hprocess: isize,
+        lphmodule: *mut isize,
+        cb: u32,
+        lpcbneeded: *mut u32,
+        dwfilterflag: u32,
+    ) -> i32;
+    fn K32GetModuleBaseNameW(
+        hprocess: isize,
+        hmodule: isize,
+        lpbasename: *mut u16,
+        nsize: u32,
+    ) -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
         x: i32,
         y: i32,
-    }
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: isize,
+    ) -> isize;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn GetDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    fn UpdateLayeredWindow(
+        hwnd: isize,
+        hdc_dst: isize,
+        ppt_dst: *const Point,
+        psize: *const Size,
+        hdc_src: isize,
+        ppt_src: *const Point,
+        cr_key: u32,
+        pblend: *const BlendFunction,
+        flags: u32,
+    ) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn MessageBeep(utype: u32) -> i32;
+    fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    fn GetClassNameW(hwnd: isize, class_name: *mut u16, max_count: i32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+}
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-        fn SetWindowPos(
-            hwnd: isize,
-            hwnd_insert_after: isize,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
-        fn GetDpiForWindow(hwnd: isize) -> u32;
-        fn GetCursorPos(point: *mut WinPoint) -> i32;
-        fn GetAsyncKeyState(vkey: i32) -> i16;
-        fn MessageBeep(utype: u32) -> i32;
-    }
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHQueryUserNotificationState(state: *mut i32) -> i32;
+}
 
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
-        fn CombineRgn(dest: isize, src1: isize, src2: isize, mode: i32) -> i32;
-        fn DeleteObject(obj: isize) -> i32;
-    }
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut u8,
+        h_section: isize,
+        offset: u32,
+    ) -> isize;
+    fn SelectObject(hdc: isize, obj: isize) -> isize;
+    fn DeleteObject(obj: isize) -> i32;
+}
 
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegOpenKeyExW(
-            hkey: isize,
-            sub_key: *const u16,
-            options: u32,
-            sam_desired: u32,
-            result: *mut isize,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hkey: isize,
-            value_name: *const u16,
-            reserved: *mut u32,
-            value_type: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> i32;
-        fn RegSetValueExW(
-            hkey: isize,
-            value_name: *const u16,
-            reserved: u32,
-            value_type: u32,
-            data: *const u8,
-            data_len: u32,
-        ) -> i32;
-        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
-        fn RegCloseKey(hkey: isize) -> i32;
-    }
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        hkey: isize,
+        sub_key: *const u16,
+        options: u32,
+        sam_desired: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: *mut u32,
+        value_type: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: u32,
+        value_type: u32,
+        data: *const u8,
+        data_len: u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-    }
+unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
 
-    pub fn is_autostart_enabled() -> bool {
-        let subkey = to_wide_null(RUN_KEY_PATH);
-        let value_name = to_wide_null(RUN_VALUE_NAME);
-        let mut hkey: isize = 0;
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
 
-        unsafe {
-            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
-                != ERROR_SUCCESS
-            {
-                return false;
-            }
-            let mut size: u32 = 0;
-            let status = RegQueryValueExW(
-                hkey,
-                value_name.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            );
-            RegCloseKey(hkey);
-            status == ERROR_SUCCESS && size > 0
+fn is_key_down(vkey: i32) -> bool {
+    unsafe { (GetAsyncKeyState(vkey) as u16 & 0x8000) != 0 }
+}
+
+fn is_autostart_enabled() -> bool {
+    let subkey = to_wide_null(RUN_KEY_PATH);
+    let value_name = to_wide_null(RUN_VALUE_NAME);
+    let mut hkey: isize = 0;
+
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return false;
         }
+        let mut size: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        status == ERROR_SUCCESS && size > 0
     }
+}
 
-    pub fn set_autostart(enabled: bool) -> bool {
-        let subkey = to_wide_null(RUN_KEY_PATH);
-        let value_name = to_wide_null(RUN_VALUE_NAME);
-        let mut hkey: isize = 0;
+fn toggle_autostart() {
+    let enable = !is_autostart_enabled();
+    let subkey = to_wide_null(RUN_KEY_PATH);
+    let value_name = to_wide_null(RUN_VALUE_NAME);
+    let mut hkey: isize = 0;
 
-        unsafe {
-            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey)
-                != ERROR_SUCCESS
-            {
-                return false;
-            }
-
-            let ok = if enabled {
-                match std::env::current_exe() {
-                    Ok(exe_path) => {
-                        let quoted = format!("\"{}\"", exe_path.display());
-                        let wide = to_wide_null(&quoted);
-                        let byte_len = (wide.len() * std::mem::size_of::<u16>()) as u32;
-                        RegSetValueExW(
-                            hkey,
-                            value_name.as_ptr(),
-                            0,
-                            REG_SZ,
-                            wide.as_ptr() as *const u8,
-                            byte_len,
-                        ) == ERROR_SUCCESS
-                    }
-                    Err(_) => false,
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return;
+        }
+        let ok = if enable {
+            match std::env::current_exe() {
+                Ok(exe_path) => {
+                    let quoted = format!("\"{}\"", exe_path.display());
+                    let wide = to_wide_null(&quoted);
+                    let byte_len = (wide.len() * std::mem::size_of::<u16>()) as u32;
+                    RegSetValueExW(
+                        hkey,
+                        value_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide.as_ptr() as *const u8,
+                        byte_len,
+                    ) == ERROR_SUCCESS
                 }
-            } else {
-                RegDeleteValueW(hkey, value_name.as_ptr()) == ERROR_SUCCESS
-            };
-
-            RegCloseKey(hkey);
-            ok
-        }
-    }
-
-    pub fn toggle_autostart() {
-        let enable = !is_autostart_enabled();
-        if set_autostart(enable) {
-            unsafe {
-                MessageBeep(if enable { MB_OK } else { MB_ICONWARNING });
+                Err(_) => false,
             }
+        } else {
+            RegDeleteValueW(hkey, value_name.as_ptr()) == ERROR_SUCCESS
+        };
+        RegCloseKey(hkey);
+        if ok {
+            MessageBeep(if enable { MB_OK } else { MB_ICONWARNING });
         }
     }
-
-    pub fn window_scale(hwnd: isize) -> f32 {
-        unsafe {
-            let dpi = GetDpiForWindow(hwnd);
-            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+}
+fn is_process_a_game(hwnd: isize) -> bool {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
         }
-    }
 
-    pub fn setup_overlay_styles(hwnd: isize) {
-        unsafe {
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_style = (ex_style & !WS_EX_APPWINDOW)
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOOLWINDOW;
-            if new_style != ex_style {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        let proc_info = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_info == 0 {
+            return false;
+        }
+        let mut path_buf = [0u16; 512];
+        let mut path_len = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_info, 0, path_buf.as_mut_ptr(), &mut path_len);
+        CloseHandle(proc_info);
+        if ok == 0 || path_len == 0 {
+            return false;
+        }
+
+        let full_path =
+            String::from_utf16_lossy(&path_buf[..path_len as usize]).to_ascii_lowercase();
+        let exe_name = full_path.rsplit('\\').next().unwrap_or("");
+        if IGNORED_EXES.contains(&exe_name) {
+            return false;
+        }
+
+        if full_path.contains("\\steamapps\\common\\")
+            || full_path.contains("\\epic games\\")
+            || full_path.contains("\\riot games\\")
+            || full_path.contains("\\xboxgames\\")
+            || full_path.contains("\\games\\")
+        {
+            return true;
+        }
+
+        let proc_mod = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if proc_mod == 0 {
+            return false;
+        }
+        let mut modules = [0isize; 256];
+        let mut needed: u32 = 0;
+        let mut is_3d = false;
+        if K32EnumProcessModulesEx(
+            proc_mod,
+            modules.as_mut_ptr(),
+            std::mem::size_of_val(&modules) as u32,
+            &mut needed,
+            LIST_MODULES_ALL,
+        ) != 0
+        {
+            let count = (needed as usize / std::mem::size_of::<isize>()).min(modules.len());
+            let mut mod_buf = [0u16; 128];
+            for &hmod in &modules[..count] {
+                let len = K32GetModuleBaseNameW(
+                    proc_mod,
+                    hmod,
+                    mod_buf.as_mut_ptr(),
+                    mod_buf.len() as u32,
                 );
-            }
-        }
-    }
-
-    pub fn apply_alpha_mask(hwnd: isize, mask: &RgbaImage) {
-        unsafe {
-            let region = build_region_from_alpha(mask);
-            if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
-                DeleteObject(region);
-            }
-        }
-    }
-
-    unsafe fn build_region_from_alpha(img: &RgbaImage) -> isize {
-        unsafe {
-            let total = CreateRectRgn(0, 0, 0, 0);
-            if total == 0 {
-                return 0;
-            }
-
-            let width = img.width() as i32;
-            let height = img.height() as i32;
-
-            for y in 0..height {
-                let mut x = 0;
-                while x < width {
-                    while x < width && img.get_pixel(x as u32, y as u32)[3] <= ALPHA_THRESHOLD {
-                        x += 1;
-                    }
-                    let start = x;
-                    while x < width && img.get_pixel(x as u32, y as u32)[3] > ALPHA_THRESHOLD {
-                        x += 1;
-                    }
-                    if x > start {
-                        let span = CreateRectRgn(start, y, x, y + 1);
-                        if span != 0 {
-                            CombineRgn(total, total, span, RGN_OR);
-                            DeleteObject(span);
-                        }
+                if len > 0 {
+                    let dll =
+                        String::from_utf16_lossy(&mod_buf[..len as usize]).to_ascii_lowercase();
+                    if dll == "vulkan-1.dll"
+                        || dll == "d3d12.dll"
+                        || dll == "nvoglv64.dll"
+                        || dll == "opengl32.dll"
+                    {
+                        is_3d = true;
+                        break;
                     }
                 }
             }
-
-            total
         }
+        CloseHandle(proc_mod);
+        is_3d
     }
+}
 
-    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
-        let mut pt = WinPoint::default();
-        unsafe {
-            if GetCursorPos(&mut pt) == 0 {
-                return None;
+fn is_ignored_window(hwnd: isize) -> bool {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let proc_info = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_info == 0 {
+            return false;
+        }
+        let mut path_buf = [0u16; 512];
+        let mut path_len = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_info, 0, path_buf.as_mut_ptr(), &mut path_len);
+        CloseHandle(proc_info);
+        if ok == 0 || path_len == 0 {
+            return false;
+        }
+        let full_path =
+            String::from_utf16_lossy(&path_buf[..path_len as usize]).to_ascii_lowercase();
+        let exe_name = full_path.rsplit('\\').next().unwrap_or("");
+        IGNORED_EXES.contains(&exe_name)
+    }
+}
+
+fn is_fullscreen_app_active(overlay_hwnd: isize) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 || fg == overlay_hwnd {
+            return false;
+        }
+        if is_ignored_window(fg) {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" {
+                return false;
             }
-            Some((pt.x, pt.y))
+        }
+
+        let mut state: i32 = 0;
+        if SHQueryUserNotificationState(&mut state) == 0
+            && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
+        {
+            return true;
+        }
+
+        if is_process_a_game(fg) {
+            return true;
+        }
+
+        let mut win_rect = Rect::default();
+        if GetWindowRect(fg, &mut win_rect) == 0 {
+            return false;
+        }
+
+        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if monitor == 0 {
+            return false;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return false;
+        }
+
+        win_rect.left <= mi.rc_monitor.left + 2
+            && win_rect.top <= mi.rc_monitor.top + 2
+            && win_rect.right >= mi.rc_monitor.right - 2
+            && win_rect.bottom >= mi.rc_monitor.bottom - 2
+    }
+}
+
+
+struct SpriteSurface {
+    hdc_mem: isize,
+    hbitmap: isize,
+    old_obj: isize,
+    size: i32,
+}
+
+impl SpriteSurface {
+    fn from_bytes(screen_dc: isize, bytes: &[u8], px: u32) -> Self {
+        let decoded = image::load_from_memory(bytes)
+            .expect("Не удалось декодировать встроенную картинку")
+            .to_rgba8();
+        let resized = image::imageops::resize(&decoded, px, px, FilterType::Lanczos3);
+
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: px as i32,
+                bi_height: -(px as i32),
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: DIB_RGB_COLORS,
+                ..Default::default()
+            },
+            bmi_colors: [0u32],
+        };
+
+        unsafe {
+            let hdc_mem = CreateCompatibleDC(screen_dc);
+            let mut bits: *mut u8 = ptr::null_mut();
+            let hbitmap = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            let old_obj = SelectObject(hdc_mem, hbitmap);
+
+            let dst = std::slice::from_raw_parts_mut(bits, (px * px * 4) as usize);
+            for (src_px, dst_px) in resized.pixels().zip(dst.chunks_exact_mut(4)) {
+                let a = src_px[3] as u16;
+                dst_px[0] = ((src_px[2] as u16 * a) / 255) as u8;
+                dst_px[1] = ((src_px[1] as u16 * a) / 255) as u8;
+                dst_px[2] = ((src_px[0] as u16 * a) / 255) as u8;
+                dst_px[3] = a as u8;
+            }
+
+            Self {
+                hdc_mem,
+                hbitmap,
+                old_obj,
+                size: px as i32,
+            }
         }
     }
 
-    pub fn move_overlay(hwnd: isize, x: i32, y: i32) {
+    fn present(&self, hwnd: isize, screen_dc: isize, dst_pos: Point) {
+        let src_pos = Point { x: 0, y: 0 };
+        let wnd_size = Size {
+            cx: self.size,
+            cy: self.size,
+        };
+        let blend = BlendFunction {
+            blend_op: AC_SRC_OVER,
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: AC_SRC_ALPHA,
+        };
         unsafe {
-            SetWindowPos(
+            UpdateLayeredWindow(
                 hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
+                screen_dc,
+                &dst_pos,
+                &wnd_size,
+                self.hdc_mem,
+                &src_pos,
                 0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
+                &blend,
+                ULW_ALPHA,
             );
         }
     }
+}
 
-    fn is_key_down(vkey: i32) -> bool {
-        unsafe { (GetAsyncKeyState(vkey) as u16 & 0x8000) != 0 }
-    }
-
-    pub fn is_exit_hotkey_pressed() -> bool {
-        is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_Q)
-    }
-
-    pub fn is_autostart_hotkey_pressed() -> bool {
-        is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_A)
-    }
-
-    pub fn is_switch_hotkey_pressed() -> bool {
-        is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_S)
+impl Drop for SpriteSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc_mem, self.old_obj);
+            DeleteObject(self.hbitmap);
+            DeleteDC(self.hdc_mem);
+        }
     }
 }
 
-fn decode_mask(bytes: &[u8], px: u32) -> RgbaImage {
-    let decoded = image::load_from_memory(bytes)
-        .expect("Не удалось декодировать встроенную картинку")
-        .to_rgba8();
-    image::imageops::resize(&decoded, px, px, FilterType::Lanczos3)
-}
+fn main() {
+    unsafe {
+        let h_instance = GetModuleHandleW(ptr::null());
+        let class_name = to_wide_null("MouseFollowerLayered");
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
 
-struct MouseFollower {
-    handles: Vec<iced_image::Handle>,
-    masks: Vec<RgbaImage>,
-    active_idx: usize,
-    hwnd: Option<isize>,
-    last_pos: Option<(i32, i32)>,
-    autostart_hotkey_was_down: bool,
-    switch_hotkey_was_down: bool,
-}
+        let dpi = GetDpiForSystem();
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let px = (IMAGE_SIZE * scale).round().max(1.0) as u32;
 
-#[derive(Debug, Clone)]
-enum Message {
-    WindowReady(Option<isize>),
-    Tick,
-}
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST
+            | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            px as i32,
+            px as i32,
+            0,
+            0,
+            h_instance,
+            0,
+        );
 
-impl Application for MouseFollower {
-    type Executor = executor::Default;
-    type Message = Message;
-    type Theme = Theme;
-    type Flags = ();
-
-    fn new(_flags: ()) -> (Self, Command<Self::Message>) {
-        let handles = SPRITE_BYTES
+        let screen_dc = GetDC(0);
+        let surfaces: Vec<SpriteSurface> = SPRITE_BYTES
             .iter()
-            .map(|bytes| iced_image::Handle::from_memory(bytes.to_vec()))
+            .map(|bytes| SpriteSurface::from_bytes(screen_dc, bytes, px))
             .collect();
 
-        let setup = window::run_with_handle(window::Id::MAIN, |handle| {
-            #[cfg(target_os = "windows")]
-            if let RawWindowHandle::Win32(win) = handle.as_raw() {
-                return Message::WindowReady(Some(win.hwnd.get()));
+        let mut active_idx = 0usize;
+        let mut last_pos = Point { x: -1, y: -1 };
+        surfaces[active_idx].present(hwnd, screen_dc, Point { x: 0, y: 0 });
+
+        let mut msg = Msg::default();
+        let mut autostart_was_down = false;
+        let mut switch_was_down = false;
+        let mut is_hidden = false;
+
+        loop {
+            while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = handle;
-            Message::WindowReady(None)
-        });
 
-        (
-            Self {
-                handles,
-                masks: Vec::new(),
-                active_idx: 0,
-                hwnd: None,
-                last_pos: None,
-                autostart_hotkey_was_down: false,
-                switch_hotkey_was_down: false,
-            },
-            setup,
-        )
-    }
+            if is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_Q) {
+                break;
+            }
 
-    fn title(&self) -> String {
-        String::from("Mouse Follower")
-    }
+            let hide_now = is_fullscreen_app_active(hwnd);
+            if hide_now != is_hidden {
+                is_hidden = hide_now;
+                ShowWindow(hwnd, if is_hidden { SW_HIDE } else { SW_SHOWNA });
+            }
+            if is_hidden {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
 
-    fn update(&mut self, message: Self::Message) -> Command<Self::Message> {
-        match message {
-            Message::WindowReady(hwnd) => {
-                self.hwnd = hwnd;
-                #[cfg(target_os = "windows")]
-                if let Some(raw_hwnd) = hwnd {
-                    let scale = win32::window_scale(raw_hwnd);
-                    let px = (IMAGE_SIZE * scale).round().max(1.0) as u32;
-                    self.masks = SPRITE_BYTES
-                        .iter()
-                        .map(|bytes| decode_mask(bytes, px))
-                        .collect();
-                    win32::setup_overlay_styles(raw_hwnd);
-                    if let Some(mask) = self.masks.get(self.active_idx) {
-                        win32::apply_alpha_mask(raw_hwnd, mask);
+            let a_down = is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_A);
+            if a_down && !autostart_was_down {
+                toggle_autostart();
+            }
+            autostart_was_down = a_down;
+
+            let s_down = is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_S);
+            if s_down && !switch_was_down {
+                active_idx = (active_idx + 1) % surfaces.len();
+                let mut pt = Point::default();
+                let pos = if GetCursorPos(&mut pt) != 0 {
+                    Point {
+                        x: pt.x + OFFSET_X,
+                        y: pt.y + OFFSET_Y,
                     }
+                } else {
+                    last_pos                };
+                last_pos = pos;
+                surfaces[active_idx].present(hwnd, screen_dc, pos);
+                MessageBeep(MB_OK);
+            }
+            switch_was_down = s_down;
+
+            let mut pt = Point::default();
+            if GetCursorPos(&mut pt) != 0 {
+                let target = Point {
+                    x: pt.x + OFFSET_X,
+                    y: pt.y + OFFSET_Y,
+                };
+                if target.x != last_pos.x || target.y != last_pos.y {
+                    last_pos = target;
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        target.x,
+                        target.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                 }
-                Command::none()
             }
-            Message::Tick => {
-                #[cfg(target_os = "windows")]
-                {
-                    if win32::is_exit_hotkey_pressed() {
-                        return window::close(window::Id::MAIN);
-                    }
 
-                    let autostart_down = win32::is_autostart_hotkey_pressed();
-                    if autostart_down && !self.autostart_hotkey_was_down {
-                        win32::toggle_autostart();
-                    }
-                    self.autostart_hotkey_was_down = autostart_down;
-
-                    let switch_down = win32::is_switch_hotkey_pressed();
-                    if switch_down && !self.switch_hotkey_was_down {
-                        self.active_idx = (self.active_idx + 1) % self.handles.len();
-                        if let (Some(hwnd), Some(mask)) =
-                            (self.hwnd, self.masks.get(self.active_idx))
-                        {
-                            win32::apply_alpha_mask(hwnd, mask);
-                        }
-                    }
-                    self.switch_hotkey_was_down = switch_down;
-
-                    if let Some(hwnd) = self.hwnd {
-                        if let Some((cx, cy)) = win32::cursor_screen_pos() {
-                            let target = (cx + OFFSET_X, cy + OFFSET_Y);
-                            if self.last_pos != Some(target) {
-                                self.last_pos = Some(target);
-                                win32::move_overlay(hwnd, target.0, target.1);
-                            }
-                        }
-                    }
-                }
-                Command::none()
-            }
+            std::thread::sleep(std::time::Duration::from_millis(7));
         }
+
+        drop(surfaces);
+        ReleaseDC(0, screen_dc);
+        DestroyWindow(hwnd);
     }
-
-    fn subscription(&self) -> Subscription<Self::Message> {
-        time::every(Duration::from_millis(4)).map(|_| Message::Tick)
-    }
-
-    fn view(&self) -> Element<'_, Self::Message> {
-        let content = iced_image(self.handles[self.active_idx].clone())
-            .width(Length::Fixed(IMAGE_SIZE))
-            .height(Length::Fixed(IMAGE_SIZE))
-            .content_fit(ContentFit::Contain);
-
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-}
-
-fn main() -> iced::Result {
-    MouseFollower::run(Settings {
-        window: window::Settings {
-            size: Size::new(IMAGE_SIZE, IMAGE_SIZE),
-            position: window::Position::Specific(Point::new(0.0, 0.0)),
-            decorations: false,
-            resizable: false,
-            level: window::Level::AlwaysOnTop,
-            ..window::Settings::default()
-        },
-        ..Settings::default()
-    })
 }
