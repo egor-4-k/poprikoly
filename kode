@@ -5,9 +5,23 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
+const STOP_RADIUS: f32 = 46.0;
+const BOB_AMPLITUDE_Y: f32 = 3.0;
+const BOB_AMPLITUDE_X: f32 = 1.2;
+const BOB_SPEED: f32 = 3.2;
+const FLIP_THRESHOLD: f32 = 0.4;
+
 const IMAGE_SIZE: f32 = 48.0;
 const OFFSET_X: i32 = 18;
 const OFFSET_Y: i32 = 22;
+
+const FOLLOW_SMOOTH: f32 = 0.025;
+
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
+
 
 const SPRITE_BYTES: [&[u8]; 2] = [
     include_bytes!("../lit.png"),
@@ -215,6 +229,7 @@ unsafe extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn GetDC(hwnd: isize) -> isize;
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn UpdateLayeredWindow(
         hwnd: isize,
         hdc_dst: isize,
@@ -539,11 +554,15 @@ struct SpriteSurface {
 }
 
 impl SpriteSurface {
-    fn from_bytes(screen_dc: isize, bytes: &[u8], px: u32) -> Self {
+        fn from_bytes(screen_dc: isize, bytes: &[u8], px: u32, flip_x: bool) -> Self {
         let decoded = image::load_from_memory(bytes)
             .expect("Не удалось декодировать встроенную картинку")
             .to_rgba8();
-        let resized = image::imageops::resize(&decoded, px, px, FilterType::Lanczos3);
+        let mut resized = image::imageops::resize(&decoded, px, px, FilterType::Lanczos3);
+        if flip_x {
+            resized = image::imageops::flip_horizontal(&resized);
+        }
+
 
         let bmi = BitmapInfo {
             bmi_header: BitmapInfoHeader {
@@ -619,6 +638,19 @@ impl Drop for SpriteSurface {
         }
     }
 }
+fn clamp_to_virtual_screen(x: f32, y: f32, sprite_px: i32) -> (f32, f32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32;
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32;
+
+        let max_x = (vx + vw - sprite_px as f32).max(vx);
+        let max_y = (vy + vh - sprite_px as f32).max(vy);
+
+        (x.clamp(vx, max_x), y.clamp(vy, max_y))
+    }
+}
 
 fn main() {
     unsafe {
@@ -663,19 +695,62 @@ fn main() {
         );
 
         let screen_dc = GetDC(0);
-        let surfaces: Vec<SpriteSurface> = SPRITE_BYTES
+                let surfaces: Vec<[SpriteSurface; 2]> = SPRITE_BYTES
             .iter()
-            .map(|bytes| SpriteSurface::from_bytes(screen_dc, bytes, px))
+            .map(|bytes| {
+                [
+                    SpriteSurface::from_bytes(screen_dc, bytes, px, false),
+                    SpriteSurface::from_bytes(screen_dc, bytes, px, true),
+                ]
+            })
             .collect();
 
         let mut active_idx = 0usize;
+        let mut facing_left = false;
         let mut last_pos = Point { x: -1, y: -1 };
-        surfaces[active_idx].present(hwnd, screen_dc, Point { x: 0, y: 0 });
+        let mut start_pt = Point::default();
+        GetCursorPos(&mut start_pt);
+        let (mut cur_x, mut cur_y) = clamp_to_virtual_screen(
+            (start_pt.x + OFFSET_X) as f32,
+            (start_pt.y + OFFSET_Y) as f32,
+            px as i32,
+        );
+
+        surfaces[active_idx][usize::from(facing_left)].present(
+            hwnd,
+            screen_dc,
+            Point {
+                x: cur_x.round() as i32,
+                y: cur_y.round() as i32,
+            },
+        );
+
+
+        let mut active_idx = 0usize;
+        let mut last_pos = Point { x: -1, y: -1 };
+                let mut start_pt = Point::default();
+        GetCursorPos(&mut start_pt);
+        let (mut cur_x, mut cur_y) = clamp_to_virtual_screen(
+            (start_pt.x + OFFSET_X) as f32,
+            (start_pt.y + OFFSET_Y) as f32,
+            px as i32,
+        );
 
         let mut msg = Msg::default();
         let mut autostart_was_down = false;
         let mut switch_was_down = false;
         let mut is_hidden = false;
+
+                surfaces[active_idx][usize::from(facing_left)].present(
+            hwnd,
+            screen_dc,
+            Point {
+                x: cur_x.round() as i32,
+                y: cur_y.round() as i32,
+            },
+        );
+
+                let bob_start = std::time::Instant::now();
 
         loop {
             while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
@@ -693,7 +768,7 @@ fn main() {
                 ShowWindow(hwnd, if is_hidden { SW_HIDE } else { SW_SHOWNA });
             }
             if is_hidden {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(100));  //тута
                 continue;
             }
 
@@ -703,30 +778,83 @@ fn main() {
             }
             autostart_was_down = a_down;
 
-            let s_down = is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_S);
+                                    let s_down = is_key_down(VK_CONTROL) && is_key_down(VK_MENU) && is_key_down(VK_S);
             if s_down && !switch_was_down {
                 active_idx = (active_idx + 1) % surfaces.len();
-                let mut pt = Point::default();
-                let pos = if GetCursorPos(&mut pt) != 0 {
-                    Point {
-                        x: pt.x + OFFSET_X,
-                        y: pt.y + OFFSET_Y,
-                    }
-                } else {
-                    last_pos                };
+                let pos = Point {
+                    x: cur_x.round() as i32,
+                    y: cur_y.round() as i32,
+                };
                 last_pos = pos;
-                surfaces[active_idx].present(hwnd, screen_dc, pos);
+                surfaces[active_idx][usize::from(facing_left)].present(hwnd, screen_dc, pos);
                 MessageBeep(MB_OK);
             }
             switch_was_down = s_down;
 
             let mut pt = Point::default();
             if GetCursorPos(&mut pt) != 0 {
-                let target = Point {
-                    x: pt.x + OFFSET_X,
-                    y: pt.y + OFFSET_Y,
+                let half = px as f32 * 0.5;
+                let center_x = cur_x + half;
+                let center_y = cur_y + half;
+                let dx = center_x - pt.x as f32;
+                let dy = center_y - pt.y as f32;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                let (raw_goal_x, raw_goal_y) = if dist > STOP_RADIUS {
+                    let scale = STOP_RADIUS / dist;
+                    (
+                        pt.x as f32 + dx * scale - half,
+                        pt.y as f32 + dy * scale - half,
+                    )
+                } else {
+                    (cur_x, cur_y)
                 };
-                if target.x != last_pos.x || target.y != last_pos.y {
+
+                let (goal_x, goal_y) = clamp_to_virtual_screen(raw_goal_x, raw_goal_y, px as i32);
+
+                let prev_x = cur_x;
+                cur_x += (goal_x - cur_x) * FOLLOW_SMOOTH;
+                cur_y += (goal_y - cur_y) * FOLLOW_SMOOTH;
+
+                if (goal_x - cur_x).abs() < 0.25 {
+                    cur_x = goal_x;
+                }
+                if (goal_y - cur_y).abs() < 0.25 {
+                    cur_y = goal_y;
+                }
+
+                let (clamped_x, clamped_y) = clamp_to_virtual_screen(cur_x, cur_y, px as i32);
+                cur_x = clamped_x;
+                cur_y = clamped_y;
+
+                let move_dx = cur_x - prev_x;
+                let mut flipped = false;
+                if move_dx < -FLIP_THRESHOLD && !facing_left {
+                    facing_left = true;
+                    flipped = true;
+                } else if move_dx > FLIP_THRESHOLD && facing_left {
+                    facing_left = false;
+                    flipped = true;
+                }
+
+                let (bob_x, bob_y) = if dist <= STOP_RADIUS {
+                    let t = bob_start.elapsed().as_secs_f32() * BOB_SPEED;
+                    ((t * 0.5).cos() * BOB_AMPLITUDE_X, t.sin() * BOB_AMPLITUDE_Y)
+                } else {
+                    (0.0, 0.0)
+                };
+
+                let (draw_x, draw_y) =
+                    clamp_to_virtual_screen(cur_x + bob_x, cur_y + bob_y, px as i32);
+
+                let target = Point {
+                    x: draw_x.round() as i32,
+                    y: draw_y.round() as i32,
+                };
+                if flipped {
+                    last_pos = target;
+                    surfaces[active_idx][usize::from(facing_left)].present(hwnd, screen_dc, target);
+                } else if target.x != last_pos.x || target.y != last_pos.y {
                     last_pos = target;
                     SetWindowPos(
                         hwnd,
